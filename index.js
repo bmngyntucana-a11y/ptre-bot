@@ -1,4 +1,4 @@
-// PTRE v4 - exclusivo Gaspra BR 185 | Kepler v3.3 | discord.js v14
+// PTRE v5 - exclusivo Gaspra BR 185 | Kepler v3.4 | discord.js v14
 import { Client, GatewayIntentBits, Events } from 'discord.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
@@ -9,7 +9,8 @@ const REFRESH_MS = 6 * 60 * 60 * 1000;
 if (!TOKEN) throw new Error('Configure DISCORD_TOKEN no Railway.');
 if (!TEAM_KEY) throw new Error('Configure PTRE_TEAM_KEY no Railway.');
 
-const gaspraIds = new Set([100260, 100107, 100023, 100216, 100018, 100012, 100043, 100007, 100006, 100005, 100605, 100079, 100044, 100021, 100108, 100042, 100174, 100266, 100092, 100046, 100113, 100086, 100034, 100091, 100095, 100290, 100070, 100035, 100230, 100061, 100667, 100256, 100051, 100076, 100143, 100121, 100010, 100085]);
+const gaspraIds = new Set([100260, 100107, 100023, 100216, 100018, 100012, 100043, 100007, 100006, 100005, 100605, 100079, 100044, 100021, 100108, 100042, 100174, 100266, 100092, 100046, 100113, 100086, 100034, 100091, 100095, 100290, 100070, 100035, 100230, 100061, 100667, 100256, 100051, 100076, 100143, 100121, 100010, 100085, 100016]);
+const expectedNames = {"100260": "Excel", "100107": "Gripen", "100023": "semnome", "100216": "IInT3rC3pTaDoR", "100018": "Frank", "100012": "Onimusha", "100043": "suplicio", "100007": "Anonymus", "100006": "NIKAOOO", "100005": "EndopLazmikBirKuluM", "100605": "kdn", "100079": "Gaspar", "100044": "YOSHIMINE", "100021": "SELDIN", "100108": "Coelho Fofinho", "100042": "Semann", "100174": "Nigiri", "100266": "cR3ml1ns", "100092": "XXXX", "100046": "Blood", "100113": "Davy JoNeS", "100086": "Fabio37", "100034": "Principe Trunks", "100091": "NiGeTEEE", "100095": "Mario62", "100290": "Zhalfiriano", "100070": "Papai Smurf", "100035": "Google Planilhas", "100230": "Morween", "100061": "Mirandaplace", "100667": "Albafica", "100256": "Covero0", "100051": "Czar Zibal", "100076": "Frankenstein", "100143": "Biribinha", "100121": "PAIZAO DA 7PC", "100010": "Ahab", "100085": "Seth", "100016": "SpeK"};
 const gaspra = {
   country: 'br',
   universe: '185',
@@ -81,6 +82,14 @@ async function loadPlayers(server) {
       const known = new Set(next.values());
       const missing = [...server.allowedIds].filter(id => !known.has(id));
       if (missing.length) console.warn('[br-185] IDs ausentes no XML:', missing.join(', '));
+      const actualNames = new Map([...next].map(([name,id]) => [id,name]));
+      let confirmed = 0;
+      for (const id of server.allowedIds) {
+        if (!known.has(id)) continue;
+        if (actualNames.get(id) === normalizeName(expectedNames[id])) confirmed++;
+        else console.warn('[br-185] Nick divergente no XML:', id, expectedNames[id], '=>', actualNames.get(id));
+      }
+      console.log('[br-185] IDs e nomes conferidos no XML:',confirmed,'/',server.allowedIds.size);
       server.playerIds = known;
     }
     server.players = next;
@@ -134,6 +143,7 @@ function buildPayload(content, server) {
     const playerID = Number(parts[10]);
     if (!server.allowedIds.has(playerID) || !server.playerIds.has(playerID) ||
         (knownID && knownID !== playerID)) {
+      console.warn('[br-185] ID divergente, fora da lista ou ausente no XML:', playerID, name);
       ignored++;
       continue;
     }
