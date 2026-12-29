@@ -1,76 +1,28 @@
-/**
- * PTRE Discord Relay v3 - Veritate EN 277 + Dione BR 182 + Gaspra BR 185
- * Arquivo para o GitHub: index.js (Node.js 18+ / discord.js v14)
- *
- * O Kepler envia linhas PTRE_SCAN|... ou PTRE_ACTIVITY|... ao Discord.
- * Este bot aceita os TRES universos no MESMO canal Discord.
- * Mensagens antigas sem etiqueta continuam indo para Veritate EN 277.
- * Novas mensagens podem indicar o universo no segundo campo:
- * PTRE_ACTIVITY|br-182|Jogador|1:100:5|planet|15|123456|0
- * O bot resolve o jogador no players.xml correto e envia ao PTRE.
- *
- * Não coloque o token Discord ou a chave PTRE neste arquivo.
- * Configure-os nas variáveis privadas do Railway.
- */
-
+// PTRE v4 - exclusivo Gaspra BR 185 | Kepler v3.3 | discord.js v14
 import { Client, GatewayIntentBits, Events } from 'discord.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
-const TEAM_KEY = process.env.PTRE_TEAM_KEY;
+const TEAM_KEY = process.env.PTRE_TEAM_KEY_GASPRA || process.env.PTRE_TEAM_KEY;
 const PTRE_ENDPOINT = 'https://ptre.chez.gg/scripts/oglight_import_player_activity.php';
 const REFRESH_MS = 6 * 60 * 60 * 1000;
 
 if (!TOKEN) throw new Error('Configure DISCORD_TOKEN no Railway.');
 if (!TEAM_KEY) throw new Error('Configure PTRE_TEAM_KEY no Railway.');
 
-// Mantém as variáveis do Veritate já cadastradas no Railway.
-// O Dione pode usar o mesmo canal (linhas marcadas br-182) ou um canal exclusivo.
 const gaspraIds = new Set([100260, 100107, 100023, 100216, 100018, 100012, 100043, 100007, 100006, 100005, 100605, 100079, 100044, 100021, 100108, 100042, 100174, 100266, 100092, 100046, 100113, 100086, 100034, 100091, 100095, 100290, 100070, 100035, 100230, 100061, 100667, 100256, 100051, 100076, 100143, 100121, 100010, 100085]);
-const servers = [
-  {
-    label: 'Veritate EN',
-    country: process.env.PTRE_COUNTRY || 'en',
-    universe: String(process.env.PTRE_UNIVERSE || '277'),
-    channelName: process.env.CHANNEL_NAME || 'scaner-ptre',
-    channelId: process.env.VERITATE_CHANNEL_ID || '', // Opcional (mais seguro)
-    playersXml: process.env.PLAYERS_XML || 'https://s277-en.ogame.gameforge.com/api/players.xml',
-    teamKey: TEAM_KEY,
-    version: process.env.PTRE_VERSION || '5.2.2',
-    players: new Map(),
-    loaded: false
-  },
-  {
-    label: 'Dione BR',
-    country: 'br',
-    universe: '182',
-    channelName: process.env.DIONE_CHANNEL_NAME || 'scaner-ptre-dione',
-    channelId: process.env.DIONE_CHANNEL_ID || '', // Opcional (mais seguro)
-    playersXml: process.env.DIONE_PLAYERS_XML || 'https://s182-br.ogame.gameforge.com/api/players.xml',
-    // Permite chave específica no Dione; se não houver, usa a atual.
-    teamKey: process.env.PTRE_TEAM_KEY_DIONE || TEAM_KEY,
-    version: process.env.PTRE_VERSION || '5.2.2',
-    players: new Map(),
-    loaded: false
-  },
-  {
-    label: 'Gaspra BR',
-    country: 'br',
-    universe: '185',
-    channelName: process.env.GASPRA_CHANNEL_NAME || 'scaner-ptre-gaspra',
-    channelId: process.env.GASPRA_CHANNEL_ID || '',
-    playersXml: process.env.GASPRA_PLAYERS_XML || 'https://s185-br.ogame.gameforge.com/api/players.xml',
-    teamKey: process.env.PTRE_TEAM_KEY_GASPRA || TEAM_KEY,
-    version: process.env.PTRE_VERSION || '5.2.2',
-    players: new Map(),
-    playerIds: new Set(),
-    allowedIds: gaspraIds,
-    loaded: false
-  }
-];
-
-// No canal compartilhado, o universo e identificado pelo prefixo da linha.
-// Se a linha NAO tiver prefixo, preservamos o comportamento anterior: en-277.
-const serverByTag = new Map(servers.map(s => [`${s.country}-${s.universe}`, s]));
+const gaspra = {
+  country: 'br',
+  universe: '185',
+  channelName: process.env.GASPRA_CHANNEL_NAME || process.env.CHANNEL_NAME || 'scaner-ptre',
+  channelId: process.env.GASPRA_CHANNEL_ID || '',
+  playersXml: 'https://s185-br.ogame.gameforge.com/api/players.xml',
+  teamKey: TEAM_KEY,
+  version: process.env.PTRE_VERSION || '5.2.2',
+  players: new Map(),
+  playerIds: new Set(),
+  allowedIds: gaspraIds,
+  loaded: false
+};
 
 const client = new Client({
   intents: [
@@ -146,37 +98,6 @@ function matchesChannel(channel, name, id) {
   return normalizeName(channel.name || '') === normalizeName(name);
 }
 
-function defaultServerForChannel(channel) {
-  // Primeiro, o canal compartilhado (default: Veritate).
-  if (matchesChannel(channel, servers[0].channelName, servers[0].channelId)) return servers[0];
-  // Mantem suporte ao canal exclusivo do Dione, caso ja tenha sido criado.
-  if (matchesChannel(channel, servers[1].channelName, servers[1].channelId)) return servers[1];
-  if (matchesChannel(channel, servers[2].channelName, servers[2].channelId)) return servers[2];
-  return null;
-}
-
-// Normaliza uma linha PTRE, removendo o campo opcional de universo.
-// Ex.: PTRE_ACTIVITY|br-182|Nome|1:2:3|planet|15|123|0
-// vira PTRE_ACTIVITY|Nome|1:2:3|planet|15|123|0.
-function routeLine(line, defaultServer) {
-  const parts = line.trim().split('|');
-  if (parts[0] !== 'PTRE_SCAN' && parts[0] !== 'PTRE_ACTIVITY') return null;
-  if (parts.length < 7) return null;
-
-  let server = defaultServer;
-  const field = String(parts[1] || '').trim().toLowerCase();
-  if (/^[a-z]{2}-\d+$/.test(field)) {
-    server = serverByTag.get(field);
-    if (!server) {
-      console.warn(`Identificador de universo desconhecido: ${field} (linha ignorada)`);
-      return null;
-    }
-    parts.splice(1, 1);
-  }
-  if (parts.length < 7) return null;
-  return { server, line: parts.join('|') };
-}
-
 function parseActivity(value) {
   const text = String(value).trim();
   if (text === '*') return '*';
@@ -202,27 +123,17 @@ function buildPayload(content, server) {
     if (!line.startsWith('PTRE_SCAN|') && !line.startsWith('PTRE_ACTIVITY|')) continue;
 
     const parts = line.split('|');
-    if (parts.length < 7) { ignored++; continue; }
-
-    const name = cleanPlayerName(parts[1]);
-    let playerID = server.players.get(normalizeName(name));
-    if (server.allowedIds) {
-      // A v3.3 manda o ID da conta lido na galaxia. O XML pode conter um nick anterior.
-      if (parts.length !== 11 || parts[7] !== 'cdr' || parts[9] !== 'pid' || !/^\d+$/.test(parts[10])) {
-        ignored++;
-        continue;
-      }
-      const pid = Number(parts[10]);
-      if (!server.allowedIds.has(pid) || !server.playerIds.has(pid) ||
-          (playerID && playerID !== pid)) {
-        console.warn('[br-185] ID divergente, ausente ou fora da lista:', pid);
-        ignored++;
-        continue;
-      }
-      playerID = pid;
+    if (parts.length !== 12 || parts[1] !== 'br-185' ||
+        parts[8] !== 'cdr' || parts[10] !== 'pid' || !/^\d+$/.test(parts[11])) {
+      ignored++;
+      continue;
     }
-    if (!playerID) {
-      console.warn(`[${server.country}-${server.universe}] Jogador ausente na API: ${name}`);
+    parts.splice(1, 1);
+    const name = cleanPlayerName(parts[1]);
+    const knownID = server.players.get(normalizeName(name));
+    const playerID = Number(parts[10]);
+    if (!server.allowedIds.has(playerID) || !server.playerIds.has(playerID) ||
+        (knownID && knownID !== playerID)) {
       ignored++;
       continue;
     }
@@ -296,52 +207,27 @@ async function sendToPtre(payload, server) {
   console.log(`[${server.country}-${server.universe}] Resposta PTRE: ${result.slice(0, 500)}`);
 }
 
+
 client.once(Events.ClientReady, async () => {
-  console.log(`Discord conectado: ${client.user.tag}`);
-  for (const server of servers) {
-    console.log(`[${server.country}-${server.universe}] Canal: #${server.channelName}`);
-  }
-  await Promise.all(servers.map(loadPlayers));
-  setInterval(() => {
-    Promise.all(servers.map(loadPlayers)).catch(error => console.error('Erro na atualização:', error));
-  }, REFRESH_MS).unref();
+  console.log('[br-185] Discord conectado. Canal:', gaspra.channelId || gaspra.channelName);
+  await loadPlayers(gaspra);
+  setInterval(() => loadPlayers(gaspra), REFRESH_MS).unref();
 });
 
 client.on(Events.MessageCreate, async message => {
   try {
-    if (!message.content || !message.channel) return;
-    if (message.author?.id === client.user?.id) return;
-
-    // So processa mensagens vindas de um canal autorizado.
-    const defaultServer = defaultServerForChannel(message.channel);
-    if (!defaultServer) return;
-    if (!message.content.includes('PTRE_SCAN|') &&
-        !message.content.includes('PTRE_ACTIVITY|')) return;
-
-    const linesByServer = new Map();
-    for (const rawLine of message.content.split(/\r?\n/)) {
-      const routed = routeLine(rawLine, defaultServer);
-      if (!routed) continue;
-      if (!linesByServer.has(routed.server)) linesByServer.set(routed.server, []);
-      linesByServer.get(routed.server).push(routed.line);
+    if (!message.content || message.author?.id === client.user?.id) return;
+    if (!matchesChannel(message.channel, gaspra.channelName, gaspra.channelId)) return;
+    if (!message.content.includes('|br-185|')) return;
+    if (!gaspra.loaded) {
+      console.warn('[br-185] API de jogadores ainda indisponível');
+      return;
     }
-
-    // Um mesmo post no Discord pode conter lotes de varios universos diferentes.
-    for (const [server, lines] of linesByServer) {
-      if (!server.loaded) {
-        console.warn(`[${server.country}-${server.universe}] API de jogadores ainda indisponivel`);
-        continue;
-      }
-      const { payload, ignored } = buildPayload(lines.join('\n'), server);
-      const total = Object.keys(payload).length;
-      if (ignored) console.warn(`[${server.country}-${server.universe}] ${ignored} linhas ignoradas`);
-      if (total > 0) {
-        try { await sendToPtre(payload, server); }
-        catch (error) { console.error(`[${server.country}-${server.universe}] Falha PTRE: ${error.message}`); }
-      }
-    }
+    const { payload, ignored } = buildPayload(message.content, gaspra);
+    if (ignored) console.warn('[br-185] Linhas ignoradas:', ignored);
+    if (Object.keys(payload).length) await sendToPtre(payload, gaspra);
   } catch (error) {
-    console.error(`Erro ao processar mensagem Discord: ${error.message}`);
+    console.error('[br-185] Falha ao processar mensagem:', error.message);
   }
 });
 
