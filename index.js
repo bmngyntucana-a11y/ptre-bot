@@ -1,9 +1,9 @@
 /**
- * PTRE Discord Relay - Veritate EN 277 + Dione BR 182
+ * PTRE Discord Relay v3 - Veritate EN 277 + Dione BR 182 + Gaspra BR 185
  * Arquivo para o GitHub: index.js (Node.js 18+ / discord.js v14)
  *
  * O Kepler envia linhas PTRE_SCAN|... ou PTRE_ACTIVITY|... ao Discord.
- * Este bot aceita os DOIS universos no MESMO canal Discord.
+ * Este bot aceita os TRES universos no MESMO canal Discord.
  * Mensagens antigas sem etiqueta continuam indo para Veritate EN 277.
  * Novas mensagens podem indicar o universo no segundo campo:
  * PTRE_ACTIVITY|br-182|Jogador|1:100:5|planet|15|123456|0
@@ -25,6 +25,7 @@ if (!TEAM_KEY) throw new Error('Configure PTRE_TEAM_KEY no Railway.');
 
 // Mantém as variáveis do Veritate já cadastradas no Railway.
 // O Dione pode usar o mesmo canal (linhas marcadas br-182) ou um canal exclusivo.
+const gaspraIds = new Set([100260, 100107, 100023, 100216, 100018, 100012, 100043, 100007, 100006, 100005, 100605, 100079, 100044, 100021, 100108, 100042, 100174, 100266, 100092, 100046, 100113, 100086, 100034, 100091, 100095, 100290, 100070, 100035, 100230, 100061, 100667, 100256, 100051, 100076, 100143, 100121, 100010, 100085]);
 const servers = [
   {
     label: 'Veritate EN',
@@ -49,6 +50,20 @@ const servers = [
     teamKey: process.env.PTRE_TEAM_KEY_DIONE || TEAM_KEY,
     version: process.env.PTRE_VERSION || '5.2.2',
     players: new Map(),
+    loaded: false
+  },
+  {
+    label: 'Gaspra BR',
+    country: 'br',
+    universe: '185',
+    channelName: process.env.GASPRA_CHANNEL_NAME || 'scaner-ptre-gaspra',
+    channelId: process.env.GASPRA_CHANNEL_ID || '',
+    playersXml: process.env.GASPRA_PLAYERS_XML || 'https://s185-br.ogame.gameforge.com/api/players.xml',
+    teamKey: process.env.PTRE_TEAM_KEY_GASPRA || TEAM_KEY,
+    version: process.env.PTRE_VERSION || '5.2.2',
+    players: new Map(),
+    playerIds: new Set(),
+    allowedIds: gaspraIds,
     loaded: false
   }
 ];
@@ -110,6 +125,12 @@ async function loadPlayers(server) {
     }
     if (next.size === 0) throw new Error('API retornou zero jogadores');
 
+    if (server.allowedIds) {
+      const known = new Set(next.values());
+      const missing = [...server.allowedIds].filter(id => !known.has(id));
+      if (missing.length) console.warn('[br-185] IDs ausentes no XML:', missing.join(', '));
+      server.playerIds = known;
+    }
     server.players = next;
     server.loaded = true;
     console.log(`[${server.country}-${server.universe}] ${next.size} jogadores carregados`);
@@ -130,6 +151,7 @@ function defaultServerForChannel(channel) {
   if (matchesChannel(channel, servers[0].channelName, servers[0].channelId)) return servers[0];
   // Mantem suporte ao canal exclusivo do Dione, caso ja tenha sido criado.
   if (matchesChannel(channel, servers[1].channelName, servers[1].channelId)) return servers[1];
+  if (matchesChannel(channel, servers[2].channelName, servers[2].channelId)) return servers[2];
   return null;
 }
 
@@ -183,7 +205,22 @@ function buildPayload(content, server) {
     if (parts.length < 7) { ignored++; continue; }
 
     const name = cleanPlayerName(parts[1]);
-    const playerID = server.players.get(normalizeName(name));
+    let playerID = server.players.get(normalizeName(name));
+    if (server.allowedIds) {
+      // A v3.3 manda o ID da conta lido na galaxia. O XML pode conter um nick anterior.
+      if (parts.length !== 11 || parts[7] !== 'cdr' || parts[9] !== 'pid' || !/^\d+$/.test(parts[10])) {
+        ignored++;
+        continue;
+      }
+      const pid = Number(parts[10]);
+      if (!server.allowedIds.has(pid) || !server.playerIds.has(pid) ||
+          (playerID && playerID !== pid)) {
+        console.warn('[br-185] ID divergente, ausente ou fora da lista:', pid);
+        ignored++;
+        continue;
+      }
+      playerID = pid;
+    }
     if (!playerID) {
       console.warn(`[${server.country}-${server.universe}] Jogador ausente na API: ${name}`);
       ignored++;
@@ -203,6 +240,10 @@ function buildPayload(content, server) {
     }
 
     const [, gal, sys, pos] = coordinates;
+    if (server.allowedIds && (+gal < 1 || +gal > 5 || +sys < 1 || +sys > 499 || +pos < 1 || +pos > 15)) {
+      ignored++;
+      continue;
+    }
     const cdr = parseDebris(parts);
     if (!payload[coord]) {
       payload[coord] = {
@@ -285,7 +326,7 @@ client.on(Events.MessageCreate, async message => {
       linesByServer.get(routed.server).push(routed.line);
     }
 
-    // Um mesmo post no Discord pode conter lotes de dois universos diferentes.
+    // Um mesmo post no Discord pode conter lotes de varios universos diferentes.
     for (const [server, lines] of linesByServer) {
       if (!server.loaded) {
         console.warn(`[${server.country}-${server.universe}] API de jogadores ainda indisponivel`);
@@ -294,7 +335,10 @@ client.on(Events.MessageCreate, async message => {
       const { payload, ignored } = buildPayload(lines.join('\n'), server);
       const total = Object.keys(payload).length;
       if (ignored) console.warn(`[${server.country}-${server.universe}] ${ignored} linhas ignoradas`);
-      if (total > 0) await sendToPtre(payload, server);
+      if (total > 0) {
+        try { await sendToPtre(payload, server); }
+        catch (error) { console.error(`[${server.country}-${server.universe}] Falha PTRE: ${error.message}`); }
+      }
     }
   } catch (error) {
     console.error(`Erro ao processar mensagem Discord: ${error.message}`);
