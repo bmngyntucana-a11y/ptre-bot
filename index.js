@@ -1,4 +1,5 @@
-// PTRE v7.1 - Gaspra BR 185 | alvos definidos pelo Kepler | discord.js v14
+// PTRE v8.0 - Gaspra BR 185 | alvos definidos pelo Kepler | discord.js v14
+import { createHash } from 'node:crypto';
 import { Client, GatewayIntentBits, Events } from 'discord.js';
 
 const TOKEN = process.env.DISCORD_TOKEN;
@@ -83,6 +84,7 @@ function parseDebris(parts) {
 
 function buildPayload(content, server) {
   const payload = Object.create(null);
+  const names = new Map();
   let ignored = 0;
 
   for (const rawLine of content.split(/\r?\n/)) {
@@ -99,7 +101,7 @@ function buildPayload(content, server) {
     const name = parts[1].trim();
     const playerID = Number(parts[10]);
     if (!server.playerIds.has(playerID)) {
-      console.warn('[br-185] ID ausente no XML:', playerID, name);
+      console.warn('[br-185] ID ausente no XML:', playerID);
       ignored++;
       continue;
     }
@@ -139,6 +141,8 @@ function buildPayload(content, server) {
     }
 
     const entry = payload[coord];
+    if (entry.player_id !== playerID || entry.id !== planetID) { ignored++; continue; }
+    if (name) names.set(playerID,name);
     entry.cdr_total_size = Math.max(entry.cdr_total_size, cdr);
     if (type === 'planet') entry.activity = parseActivity(parts[4]);
     if (type === 'moon' && moonID > 0) {
@@ -147,7 +151,7 @@ function buildPayload(content, server) {
     }
   }
 
-  return { payload, ignored };
+  return { payload, names, ignored };
 }
 
 async function sendToPtre(payload, server) {
@@ -161,18 +165,125 @@ async function sendToPtre(payload, server) {
   const total = Object.keys(payload).length;
   console.log(`[${server.country}-${server.universe}] Enviando ${total} posições ao PTRE`);
   const response = await fetch(url, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(30000)
   });
-  const result = await response.text();
-  if (!response.ok) {
-    throw new Error(`PTRE HTTP ${response.status}: ${result.slice(0, 300)}`);
-  }
-  console.log(`[${server.country}-${server.universe}] Resposta PTRE: ${result.slice(0, 500)}`);
+  if (!response.ok) throw new Error('HTTP_' + response.status);
+  const data = await response.json();
+  if (Number(data?.code)!==1) throw new Error('RECUSADO');
+  const complete = Number(data.positions_valid_count)===total &&
+    Number(data.positions_dropped_count)===0 && Number(data.activity_count)>0;
+  console.log(complete ? '[ATIVIDADE_OK]' : '[ATIVIDADE_VERIFICAR]',
+    'validas=',data.positions_valid_count,'total=',total,'atividades=',data.activity_count,
+    'descartadas=',data.positions_dropped_count,'ids=',[...new Set(Object.values(payload).map(p=>p.player_id))].join(','));
 }
 
+// Gaspra BR. Sincronização experimental de alvos compartilhados.
+// Referência de formato: https://openuserjs.org/scripts/GeGe_GM/EasyPTRE/source
+// O canal recebe os dados reais do Kepler. Nenhuma lista fixa de alvos.
+// PTRE_SYNC_TARGETS=0 desliga apenas a sincronização de alvos.
+// PTRE_PRIVATE_IDS=100001,100002 impede que esses IDs sejam adicionados à lista.
+// PTRE_PLAYER_ID e PTRE_CLIENT_ID são opcionais. Não use IDs de terceiros.
+// GASPRA_WEBHOOK_ID contém apenas o número do webhook, nunca a URL ou o token.
+const syncOn = process.env.PTRE_SYNC_TARGETS !== '0';
+const sourceHook = process.env.GASPRA_WEBHOOK_ID || '1499318598790021140';
+const hidden = new Set((process.env.PTRE_PRIVATE_IDS || '').split(',').map(Number));
+const owner = process.env.PTRE_PLAYER_ID || '';
+const relayID = process.env.PTRE_CLIENT_ID || createHash('sha256')
+  .update('br185-ptre-relay-' + sourceHook).digest('hex').slice(0,26);
+const pending = new Map();
+const confirmed = new Set();
+const linked = new Set();
+let syncing = false;
+let warnedSource = false;
+let nextSync = 0;
+let failures = 0;
+
+function table(id) {
+  return 'https://ptre.chez.gg/advanced_activity_table.php?country=br&univers=185&player_id=' + id;
+}
+
+function observe(payload, names) {
+  for (const {player_id:id} of Object.values(payload)) {
+    const pseudo = names.get(id);
+    if (!pseudo || hidden.has(id) || id === Number(owner)) continue;
+    if (!linked.has(id)) {
+      console.log('[TABELA]', id, table(id));
+      linked.add(id);
+    }
+    if (syncOn && !confirmed.has(id)) pending.set(id,pseudo);
+  }
+}
+
+// A operação de alvos nunca bloqueia a de atividades.
+async function targetRequest(records) {
+  const url = new URL('https://ptre.chez.gg/scripts/api_sync_data_v2.php');
+  const params = {tool:'ptre-relay',country:'br',univers:'185',version:'8.0.0',
+    team_key:TEAM_KEY,ptre_id:relayID,ui_lang:'br'};
+  if (/^[1-9]\d*$/.test(owner)) params.current_player_id = owner;
+  url.search = new URLSearchParams(params).toString();
+  const response = await fetch(url, {
+    method:'POST', redirect:'error', signal:AbortSignal.timeout(15000),
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({push:records ? {targets:records} : {},pull:['targets']})
+  });
+  if (!response.ok) throw new Error('HTTP_' + response.status);
+  const json = await response.json();
+  if (Number(json?.code)!==1) throw new Error('RECUSADO');
+  const list = json?.data?.targets;
+  if (!Array.isArray(list)) throw new Error('LISTA_AUSENTE');
+  const result = new Map();
+  for (const row of list) {
+    const id = Number(row?.id);
+    if (!Number.isSafeInteger(id) || id<=0 || typeof row.pseudo!=='string' ||
+        !row.pseudo.trim() || result.has(id)) throw new Error('LISTA_INVALIDA');
+    result.set(id,{id:row.id,pseudo:row.pseudo});
+  }
+  return result;
+}
+
+async function syncTargets() {
+  if (!syncOn || syncing || !pending.size || Date.now()<nextSync) return;
+  syncing = true;
+  try {
+    const batch = new Map(pending);
+    const previous = await targetRequest();
+    const merged = new Map(previous);
+    for (const [id,pseudo] of batch) {
+      if (!merged.has(id)) merged.set(id,{id,pseudo});
+    }
+    if (merged.size>300) throw new Error('LIMITE_300');
+    const changed = merged.size!==previous.size;
+    const after = changed ? await targetRequest([...merged.values()]) : previous;
+    if ([...previous.keys()].some(id=>!after.has(id))) throw new Error('LISTA_INCOMPLETA');
+    let missing=0;
+    for (const id of batch.keys()) {
+      if (after.has(id)) {
+        confirmed.add(id);
+        pending.delete(id);
+        console.log('[ALVO_CONFIRMADO]',id,table(id));
+      } else {
+        missing++;
+        console.warn('[ALVO_NAO_CONFIRMADO]',id);
+      }
+    }
+    console.log('[ALVOS] solicitados=',batch.size,'confirmados=',batch.size-missing,
+      'pendentes=',pending.size,'total_equipe=',after.size);
+    if (missing) throw new Error('PARCIAL');
+    failures=0;
+    nextSync=Date.now()+60000;
+  } catch (e) {
+    const reason=/^(HTTP_\d+|RECUSADO|LISTA_AUSENTE|LISTA_INVALIDA|LISTA_INCOMPLETA|LIMITE_300|PARCIAL)$/.test(e.message)
+      ? e.message : 'REDE_OU_FORMATO';
+    const wait=Math.min(3600,120*2**Math.min(failures++,5));
+    nextSync=Date.now()+wait*1000;
+    console.warn('[ALVOS_PENDENTES]',reason,'quantidade=',pending.size,
+      'nova_tentativa_s=',wait,'| envio de atividades independente');
+  } finally { syncing=false; }
+}
+setInterval(syncTargets,65000).unref();
 
 const fila = [];
 let ultimo = 0;
@@ -183,16 +294,17 @@ let aviso = 0;
 async function processar(item) {
   const { id, texto, chegada } = item;
   try {
-    const { payload, ignored } = buildPayload(texto, gaspra);
+    const { payload, names, ignored } = buildPayload(texto, gaspra);
     const n = Object.keys(payload).length;
     if (ignored) console.warn(id, 'Linhas ignoradas:', ignored);
     if (!n) return;
+    observe(payload,names);
     const inicio = Date.now();
     console.log(id, 'posicoes=' + n, 'interno_ms=' + (inicio - chegada));
     await sendToPtre(payload, gaspra);
     console.log(id, 'ptre_ms=' + (Date.now() - inicio));
   } catch (e) {
-    console.error(id, 'Falha no lote:', e.message);
+    console.error(id, 'Falha no lote:', /^(HTTP_\d+|RECUSADO)$/.test(e.message) ? e.message : 'REDE_OU_FORMATO');
   }
 }
 
@@ -214,7 +326,8 @@ async function atualizar() {
 
 client.once(Events.ClientReady, () => {
   pronto = Date.now();
-  console.log('[br-185] v7.1 Discord conectado:', gaspra.channelId || gaspra.channelName);
+  console.log('[ALVOS] sincronizacao=',syncOn,'| somente webhook de dados do Kepler');
+  console.log('[br-185] v8.0 Discord conectado:', gaspra.channelId || gaspra.channelName);
   setInterval(() => {
     const agora = Date.now();
     const segundos = Math.floor((agora - (ultimo || pronto)) / 1000);
@@ -230,6 +343,13 @@ client.once(Events.ClientReady, () => {
 client.on(Events.MessageCreate, m => {
   if (m.author?.id === client.user?.id) return;
   if (!matchesChannel(m.channel, gaspra.channelName, gaspra.channelId)) return;
+  if (m.webhookId !== sourceHook) {
+    if (!warnedSource && m.content?.includes('|br-185|')) {
+      console.warn('[ORIGEM_IGNORADA] confira GASPRA_WEBHOOK_ID');
+      warnedSource=true;
+    }
+    return;
+  }
   canal = Date.now();
   if (!/^\s*PTRE_(SCAN|ACTIVITY)\|br-185\|/m.test((m.content || '').trim())) return;
   const item = { id: m.id, texto: m.content, chegada: canal };
